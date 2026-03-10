@@ -22,21 +22,28 @@ GIF89a supports multi-frame sequences with per-frame custom palettes, making it 
 
 ---
 
-## ADR-002: Fixed-size 256×256 frames as database pages
+## ADR-002: Fixed-size 256×256 logical frames as database pages
 
 **Date:** 2025  
 **Status:** Accepted
 
 ### Decision
-All data frames are exactly 256×256 pixels. This is non-negotiable for data frames; non-data frames (HEADER, CATALOG, SCHEMA, etc.) also use 256×256 for simplicity.
+All logical database frames are exactly 256×256 bytes. This applies to the embedded database
+payload, not to the visible carrier GIF frames.
 
 ### Reasoning
-Fixed-size pages are the foundation of every real database engine (PostgreSQL uses 8 KB pages, SQLite uses 4 KB). They enable O(1) seek by frame index, predictable memory usage during decoding, and simple page chain arithmetic. 256×256 was chosen because it is a natural power-of-two square, gives ~192 KB of usable storage per data page (a reasonable page size), and produces a GIF that is visually interesting without being enormous.
+Fixed-size pages are the foundation of every real database engine (PostgreSQL uses 8 KB pages,
+SQLite uses 4 KB). They enable O(1) seek by logical frame index, predictable memory usage during
+decoding, and simple page-chain arithmetic. `256×256` was chosen because it is a natural
+power-of-two square and gives ~192 KB of usable storage per logical DATA page.
 
 ### Alternatives Considered
-- **Variable-size frames:** More space-efficient for small records, but requires scanning to find frames — eliminates the seekability property.
-- **Larger frames (512×512 or 1024×1024):** Larger pages reduce overhead but make small databases wasteful and slow to open in image viewers.
-- **Smaller frames (64×64):** Too small; the per-frame overhead (palette, header) becomes proportionally expensive.
+- **Variable-size pages:** More space-efficient for small records, but requires scanning to find
+  page boundaries and eliminates the fixed-page property.
+- **Larger pages (512×512 or 1024×1024):** Lower metadata overhead, but wasteful for small
+  databases.
+- **Smaller pages (64×64):** Too small; header and chaining overhead become proportionally
+  expensive.
 
 ---
 
@@ -46,10 +53,14 @@ Fixed-size pages are the foundation of every real database engine (PostgreSQL us
 **Status:** Accepted
 
 ### Decision
-Each logical data page spans three consecutive GIF frames — one frame per color channel (R, G, B). Each frame uses a 256-entry grayscale identity palette.
+Each logical data page spans three consecutive logical frames — one frame per color channel (R, G,
+B). Each logical frame uses a 256-entry grayscale identity palette.
 
 ### Reasoning
-GIF frames are 8-bit indexed color. Storing 1 byte per pixel (using an identity palette) is safe and lossless. To achieve higher density without corrupting data, we split each data page across three grayscale frames and interleave at decode time. This gives 3 bytes per pixel with zero corruption risk.
+The internal logical frame format is still 8-bit indexed-color compatible. Storing 1 byte per pixel
+(using an identity palette) is safe and lossless. To achieve higher density without corrupting
+data, each logical data page is split across three grayscale logical frames and interleaved at
+decode time. This gives 3 bytes per pixel with zero corruption risk.
 
 True RGB per-pixel encoding (packing 3 channels into one frame's pixel values) is **not possible** in GIF because GIF pixels are palette indices, not RGB triples. Attempting to use RGB values directly would require a 16-million-entry palette, which GIF cannot support.
 
@@ -105,15 +116,20 @@ Reed-Solomon adds approximately 20–30% file size overhead and significant impl
 **Status:** Accepted
 
 ### Decision
-Deletes write a new TOMB frame pointing to the deleted page's `page_id`. The original DATA frames are not removed or modified.
+Deletes write a new TOMB frame pointing to the deleted page's `page_id`. The original DATA frames
+are not removed or modified.
 
 ### Reasoning
-GIF frames cannot be efficiently removed from the middle of a file — doing so would require rewriting the entire file, invalidating all stored frame indices. Tombstone deletion is O(1) (append one frame) and keeps the format append-only, which simplifies the write path and eliminates any risk of data loss during a failed delete operation.
+Logical page removal would require rebuilding the embedded payload and rewriting frame indices.
+Tombstone deletion is O(1) (append one frame) and keeps the logical format append-only, which
+simplifies the write path and eliminates any risk of partial page rewrites during a failed delete
+operation.
 
 Space reclamation is handled by the future `gifdb compact` command, which rewrites the GIF from scratch omitting tombstoned pages.
 
 ### Alternatives Considered
-- **In-place deletion (zero out the frame):** Would invalidate frame indices for all subsequent frames. Rejected.
+- **In-place deletion (zero out the frame):** Would require page rewrite rules that the current
+  implementation does not have. Rejected.
 - **Linked list of free pages:** Too complex for v0.1. Deferred.
 - **Copy-on-write pages:** Elegant but requires a more complex page management layer. Deferred to v0.2.
 
@@ -150,3 +166,51 @@ A single-table design would be easier to implement initially but would require a
 ### Alternatives Considered
 - **Single table per file:** Simpler, but a user would need one GIF file per table. Rejected as too limiting.
 - **Namespaced keys in a flat store:** A key-value approach with `tablename/key` namespacing. Rejected because it cannot enforce typed schemas or column constraints.
+
+---
+
+## ADR-009: One logical row per written data page in the current engine
+
+**Date:** 2026-03-10  
+**Status:** Accepted
+
+### Decision
+The writer stores one inserted row per logical DATA page, even though the format supports
+`row_count > 1` and the decoder can read multi-row payloads.
+
+### Reasoning
+The documented delete mechanism is page-level tombstoning. Without a row-level tombstone format or
+an in-place rewrite strategy, deleting a single matching row from a mixed page would implicitly
+delete neighboring non-matching rows. Writing one row per page keeps delete semantics exact and
+simple while still preserving the intended GIF-native page architecture.
+
+### Alternatives Considered
+- **Pack multiple rows per page immediately:** More space-efficient, but makes exact tombstone
+  deletes impossible without additional format work.
+- **Rewrite pages in place on delete:** Possible, but materially more complex and less robust for a
+  first functional implementation.
+
+---
+
+## ADR-010: Arbitrary GIF carrier mode via Application Extension
+
+**Date:** 2026-03-10  
+**Status:** Accepted
+
+### Decision
+Store the database payload in a dedicated GIF Application Extension and treat the outer GIF as a
+carrier file that may have arbitrary dimensions and arbitrary visual frames.
+
+### Reasoning
+The original "every visible frame is a database page" design prevented normal GIFs from acting as
+database files. Carrier mode removes the hard dependency on visible frame size and visible frame
+positions while preserving the fixed-size logical page design internally. It allows commands like
+`gifdb create existing-animation.gif` to attach a database to a real animation without destroying
+that animation.
+
+### Alternatives Considered
+- **Visible-frame-owned layout only:** Simpler, but incompatible with arbitrary input GIFs.
+- **Steganography inside visible pixels:** More flexible in theory, but materially more complex and
+  fragile.
+- **GIF comment extension:** Possible, but the application extension is a clearer, better-bounded
+  place to store structured binary data.

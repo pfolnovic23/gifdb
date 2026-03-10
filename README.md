@@ -1,146 +1,118 @@
-# gifdb 🎞️
+# gifdb
 
-> A fully queryable, multi-table database engine — stored entirely inside a GIF file.
+> A queryable multi-table database stored inside a valid GIF file.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.75%2B-orange.svg)](https://www.rust-lang.org/)
 [![Status: Pre-alpha](https://img.shields.io/badge/status-pre--alpha-red.svg)]()
 
-`gifdb` is a novelty-but-serious embedded database where every record, schema, and index lives inside the frames of a valid GIF89a file. No extraction. No side-car files. You query the GIF directly.
+`gifdb` is an embedded database with a carrier-GIF architecture:
+
+- the outer file is a normal GIF87a/GIF89a image or animation
+- the database payload is stored in a custom GIF Application Extension
+- the logical database pages are fixed-size internal frames, independent of the carrier GIF's dimensions
+
+That means an existing animation like `heart-smoking-heart.gif` can now host a database without being resized into a 256x256 noise file.
+
+## Quick Start
+
+Create a brand-new database in a minimal carrier GIF:
 
 ```bash
-gifdb create mydb.gif
-gifdb table create mydb.gif users id:u32 name:str email:str
-gifdb insert mydb.gif users '{"id":1,"name":"Pavel","email":"p@gifdb.dev"}'
-gifdb get mydb.gif users --where "id=1"
-# → {"id":1,"name":"Pavel","email":"p@gifdb.dev"}
+cargo run -- create demo.gif
+cargo run -- table create demo.gif users id:u32 name:str email:str
+cargo run -- insert demo.gif users '{"id":1,"name":"Pavel","email":"p@gifdb.dev"}'
+cargo run -- get demo.gif users --where "id=1"
 ```
 
-The resulting `mydb.gif` is a valid GIF file. Open it in any image viewer — it looks like colorful noise. Under the hood, it's a structured database.
+Attach a database to an existing GIF in place:
 
----
+```bash
+cp heart-smoking-heart.gif heart-db.gif
+cargo run -- create heart-db.gif --name heart-db
+cargo run -- table create heart-db.gif users id:u32 name:str
+cargo run -- insert heart-db.gif users '{"id":1,"name":"Pavel"}'
+cargo run -- verify heart-db.gif
+```
 
 ## How It Works
 
-GIF89a stores sequences of frames. `gifdb` repurposes each frame as a **typed database page**:
+`gifdb` no longer assumes the database owns the visible GIF frames.
 
-- **Frame 0** — DB header (version, timestamps, table count)
-- **Frame 1** — Catalog (table registry with schema pointers)
-- **Frame N** — Schema, Index, Data, or Tombstone pages
+- `create <path.gif>` on a missing path writes a minimal 1x1 carrier GIF and attaches an empty database payload.
+- `create <path.gif>` on an existing valid GIF keeps the original animation as the carrier and attaches the payload in place.
+- `open`, `inspect`, and `verify` scan the GIF for the `gifdb` Application Extension instead of assuming the header is in visible frame `0`.
 
-Data is encoded using a **3-channel RGB trick**: every logical data page spans 3 consecutive GIF frames (one per color channel — R, G, B). Each frame uses a fixed 256-entry grayscale identity palette, so GIF's color quantization never corrupts byte values. The decoder zips triplets back into raw bytes.
+Inside that payload, `gifdb` still uses the original logical page model:
 
-This means **1 pixel = 3 bytes of data**, and a 256×256 frame page holds ~192 KB of structured records.
+- logical frame `0` is the database header
+- logical frame `1` is the table catalog
+- schema, data, index, and tombstone frames follow
+- each logical DATA page is still stored as an internal R/G/B triplet of fixed-size `256x256` frames
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for the full format specification.
+The carrier GIF dimensions can be arbitrary. The fixed `256x256` size now applies only to internal logical frames, not to the visible animation.
 
----
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the current storage layout.
 
 ## Features
 
-- 🗂️ **Multi-table** — define named tables with typed schemas
-- 🔍 **Queryable in place** — no extraction, reads GIF frames directly
-- 📐 **Fixed-size pages** — 256×256px frames, seekable like a real DB
-- 🧮 **CRC32 checksums** — per-frame integrity verification
-- ☠️ **Tombstone deletes** — logical deletion without rewriting frames
-- 🦀 **Written in Rust** — fast, safe, zero unsafe code goal
-- 📁 **Valid GIF output** — opens in any GIF viewer
-
----
-
-## Installation
-
-```bash
-cargo install gifdb
-```
-
-Or build from source:
-
-```bash
-git clone https://github.com/YOUR_USERNAME/gifdb
-cd gifdb
-cargo build --release
-./target/release/gifdb --help
-```
-
----
+- Multi-table typed schemas
+- Filtered queries with `--where`
+- Tombstone deletes
+- CRC32 verification
+- Carrier GIF preservation for existing files
+- Works with arbitrary valid GIF dimensions
+- Functional CLI for create/inspect/verify/table/insert/scan/get/delete
 
 ## CLI Reference
 
 ```bash
 # Database management
-gifdb create <file.gif>                          # Create a new database
-gifdb inspect <file.gif>                         # Dump frame map and metadata
-gifdb verify <file.gif>                          # Verify all frame checksums
+gifdb create <file.gif>                          # create a new DB or attach one to an existing GIF
+gifdb inspect <file.gif>                         # print logical frame map + metadata
+gifdb verify <file.gif>                          # verify payload checksums
 
 # Table management
-gifdb table create <file.gif> <table> <col:type...>   # Create a table
-gifdb table list <file.gif>                           # List all tables
-gifdb table drop <file.gif> <table>                   # Drop a table
+gifdb table create <file.gif> <table> <col:type...>
+gifdb table list <file.gif>
+gifdb table drop <file.gif> <table>
 
 # Data operations
-gifdb insert <file.gif> <table> '<json>'         # Insert a record
-gifdb get <file.gif> <table> --where "<expr>"    # Query records
-gifdb delete <file.gif> <table> --where "<expr>" # Delete records (tombstone)
-gifdb scan <file.gif> <table>                    # Full table scan
+gifdb insert <file.gif> <table> '<json>'
+gifdb get <file.gif> <table> --where "<expr>"
+gifdb delete <file.gif> <table> --where "<expr>"
+gifdb scan <file.gif> <table>
 ```
 
-### Supported Column Types
+## Current Limits
 
-| Type | Description |
-|------|-------------|
-| `u32` | Unsigned 32-bit integer |
-| `i32` | Signed 32-bit integer |
-| `u64` | Unsigned 64-bit integer |
-| `f64` | 64-bit float |
-| `str` | UTF-8 string (length-prefixed) |
-| `bool` | Boolean (1 byte) |
-| `bytes` | Raw byte blob |
+- Index frames exist in the format, but indexed lookup is not wired into query execution yet.
+- The current writer stores one logical row per logical DATA page. This keeps tombstone deletes exact.
+- `gifdb` relies on a custom GIF Application Extension. Some third-party GIF optimization tools may strip unknown extensions and destroy the embedded database payload.
 
----
+## Status
 
-## Capacity
+As of 2026-03-10, the repository contains a working Rust implementation with:
 
-| Frames | Data Pages | Usable Storage |
-|--------|-----------|----------------|
-| 1,000  | ~333      | ~62 MB         |
-| 5,000  | ~1,666    | ~312 MB        |
-| 10,000 | ~3,333    | ~620 MB        |
+- carrier-mode create/open/save for arbitrary GIFs
+- CLI commands for create/inspect/verify/table create/list/drop/insert/scan/get/delete
+- integration tests against `heart-smoking-heart.gif`
+- line coverage above 90% and region coverage targeted above 90%
 
-A practical embedded database comfortably fits in **1,000–5,000 frames**.
+Still pending:
 
----
+- index-backed query acceleration
+- compaction
+- benchmarking and release packaging
 
-## Project Status
+## Build And Test
 
-`gifdb` is **pre-alpha**. The format specification is stable; the implementation is in progress.
-
-- [x] Format specification
-- [ ] GIF frame I/O layer (`gif` crate integration)
-- [ ] Header + Catalog encoding/decoding
-- [ ] Schema system + column types
-- [ ] Data page encoding (RGB triplet frames)
-- [ ] CRC32 checksum verification
-- [ ] Insert + full scan
-- [ ] Index frames + fast lookup
-- [ ] Tombstone deletes
-- [ ] CLI (clap)
-- [ ] Benchmarks
-
-See [ROADMAP.md](ROADMAP.md) for the detailed plan.
-
----
-
-## Contributing
-
-Contributions are very welcome! Please read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a PR.
-
----
+```bash
+cargo test
+cargo clippy --all-targets -- -D warnings
+cargo llvm-cov --summary-only --tests
+```
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
-
----
-
-> *"Why store your database in a GIF? Because you can."*
+MIT. See [LICENSE](LICENSE).

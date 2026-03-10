@@ -180,7 +180,7 @@ docs(arch): document TOMB frame layout
 | Thing | Where it lives |
 |-------|---------------|
 | File format magic bytes and constants | `src/format/constants.rs` |
-| GIF frame read/write | `src/gif/codec.rs` |
+| Carrier GIF parse/write | `src/gif/codec.rs` |
 | Frame type definitions | `src/format/frame.rs` |
 | Row encode/decode | `src/format/data.rs` |
 | RGB channel split/interleave | `src/format/data.rs` |

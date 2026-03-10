@@ -6,7 +6,10 @@ This file tells AI coding agents (Claude, Cursor, Copilot, etc.) everything they
 
 ## What This Project Is
 
-`gifdb` is a multi-table database engine where all data — records, schemas, indexes — is stored inside the frames of a valid GIF89a image file. There is no extraction step; the GIF is queried directly. See [ARCHITECTURE.md](ARCHITECTURE.md) for the complete format specification.
+`gifdb` is a multi-table database engine stored inside a valid GIF file. The outer GIF is now a
+carrier; the database payload lives in a custom GIF Application Extension and is queried directly
+without sidecar files. See [ARCHITECTURE.md](ARCHITECTURE.md) for the complete format
+specification.
 
 **Primary language:** Rust (stable, 1.75+)
 **Key constraint:** The output must always be a valid, openable GIF89a file.
@@ -51,7 +54,12 @@ All CI checks must pass: `cargo fmt --check`, `cargo clippy -- -D warnings`, `ca
 
 ## Architecture in One Paragraph
 
-The `gif/codec.rs` module owns all raw GIF I/O (reads/writes GIF frames using the `gif` crate with a fixed 256-entry identity palette). The `format/` modules define typed structs for each frame kind (HEADER, CATALOG, SCHEMA, DATA, INDEX, TOMB) and handle byte-level encode/decode. The `engine/` modules sit on top — `db.rs` owns the file handle, `writer.rs` appends pages and updates the CATALOG, `reader.rs` seeks frames and decodes R/G/B triplets, `query.rs` filters rows. The `cli/` modules wire everything to clap subcommands.
+The `gif/codec.rs` module owns carrier-GIF parsing and payload injection/removal. The `format/`
+modules define typed structs for each logical frame kind (HEADER, CATALOG, SCHEMA, DATA, INDEX,
+TOMB) and handle byte-level encode/decode. The `engine/` modules sit on top: `db.rs` owns
+create/open/save, `writer.rs` appends logical pages and updates the CATALOG, `reader.rs` walks
+logical frames and decodes R/G/B triplets, `query.rs` filters rows. The `cli/` modules wire
+everything to clap subcommands.
 
 **Never let CLI modules touch the `gif` crate directly. Always go through `engine/`.**
 
@@ -61,7 +69,8 @@ The `gif/codec.rs` module owns all raw GIF I/O (reads/writes GIF frames using th
 
 This is the heart of the project. Read it carefully before touching any data path.
 
-One logical DATA page = **three consecutive GIF frames** (R, G, B channels):
+One logical DATA page = **three consecutive logical frames** (R, G, B channels) inside the embedded
+payload:
 
 ```
 raw bytes: [b0, b1, b2, b3, b4, b5, b6, b7, b8, ...]
@@ -70,11 +79,13 @@ G frame:   [b1, b4, b7, ...]
 B frame:   [b2, b5, b8, ...]
 ```
 
-Each GIF frame uses the **identity palette**: palette entry N = RGB(N, N, N). This means pixel index N encodes byte value N with zero loss. GIF's color quantization never fires because every possible byte value is already in the palette.
+Each logical frame uses the **identity palette**: palette entry N = RGB(N, N, N). This means pixel
+index N encodes byte value N with zero loss.
 
 **Decoding:** read R[i], G[i], B[i] → emit bytes b[3i], b[3i+1], b[3i+2]. Trim final page to `payload_len`.
 
-**Never** try to pack 3 channels into a single frame's RGB pixel values — GIF frames are indexed color, not true color.
+**Never** try to pack 3 channels into a single frame's RGB pixel values. The visible carrier GIF is
+separate from the logical DATA triplets.
 
 ---
 
@@ -82,12 +93,12 @@ Each GIF frame uses the **identity palette**: palette entry N = RGB(N, N, N). Th
 
 | Module | Owns | Must NOT |
 |--------|------|----------|
-| `gif/codec.rs` | GIF frame read/write, identity palette, file seeks | Know about row formats or schemas |
+| `gif/codec.rs` | Carrier GIF parse/write, payload envelope, identity palette helpers | Know about row formats or schemas |
 | `format/frame.rs` | FrameType enum, 4-byte frame magic header | Touch the GIF file |
 | `format/data.rs` | Row encode/decode, R/G/B split/interleave | Know about GIF internals |
 | `format/catalog.rs` | CATALOG frame serialize/deserialize | Modify the GIF file |
 | `engine/writer.rs` | Appending pages, updating CATALOG in place | Parse CLI input |
-| `engine/reader.rs` | Seeking to frames, decoding triplets, page chain walk | Write to the GIF file |
+| `engine/reader.rs` | Walking logical frames, decoding triplets, page chain walk | Write to the GIF file |
 | `engine/query.rs` | `--where` expression evaluation | Touch frame I/O |
 | `cli/*.rs` | Parse args, call engine, print JSON | Touch format or gif modules directly |
 
